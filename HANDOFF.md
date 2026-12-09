@@ -54,7 +54,7 @@ Known issues:
 ## Build and install
 
 ```powershell
-cd C:\Users\Crystal\Documents\GarminCirqa\android
+cd C:\Users\Crystal\repos\circaband\android
 $env:JAVA_HOME = "C:\Program Files\Android\Android Studio\jbr"
 .\gradlew.bat assembleDebug
 & "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe" -s <serial> install -r app\build\outputs\apk\debug\app-debug.apk
