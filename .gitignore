@@ -1,0 +1,14 @@
+# Personal band data and analysis output
+data/
+# Python virtual environment
+tools/.venv/
+__pycache__/
+# Machine-specific SDK path
+local.properties
+# Build and IDE output
+.gradle/
+.kotlin/
+build/
+.idea/
+*.iml
+*.apk
