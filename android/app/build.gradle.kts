@@ -29,4 +29,5 @@ kotlin {
 
 dependencies {
     implementation("com.garmin:fit:21.176.0")
+    implementation("org.osmdroid:osmdroid-android:6.1.20")
 }

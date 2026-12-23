@@ -6,7 +6,9 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
+import android.graphics.RectF
 import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewConfiguration
 import java.time.Instant
@@ -41,6 +43,35 @@ class ChartView(context: Context) : View(context) {
     var unit = ""
     /** A shaded value range drawn behind the data, e.g. the HRV baseline. */
     var band: Pair<Float, Float>? = null
+    /** LINE only: name of [points] in the readout when [extra] lines are drawn too. */
+    var name = ""
+    /** LINE only: more lines on the same axes, named in the readout. */
+    var extra: List<Series> = emptyList()
+
+    class Series(val name: String, val points: SortedMap<Long, Float>, val color: Int)
+
+    /** Time spans [start, end) shaded behind the data, e.g. days with a log entry. */
+    var spans: List<Pair<Long, Long>> = emptyList()
+    var heightDp = 150
+    /** Called on a tap (not a sideways slide); used to open the chart full screen. */
+    var onOpen: (() -> Unit)? = null
+    /**
+     * Dragging to reorder: after a hold, [onDragStart] gets the finger's screen Y, then [onDragMove]
+     * follows it until [onDragEnd] on release.
+     */
+    var onDragStart: ((Float) -> Unit)? = null
+    var onDragMove: ((Float) -> Unit)? = null
+    var onDragEnd: (() -> Unit)? = null
+    private var longPressed = false
+    private var lastRawY = 0f
+    private val longPress = Runnable {
+        longPressed = true
+        cursorTime = null
+        invalidate()
+        parent?.requestDisallowInterceptTouchEvent(true) // keep the scroll view from taking the drag
+        performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS)
+        onDragStart?.invoke(lastRawY)
+    }
 
     private val density = resources.displayMetrics.density
     private val zone = ZoneId.systemDefault()
@@ -53,6 +84,8 @@ class ChartView(context: Context) : View(context) {
     private val cursor = Paint().apply { color = 0xFFFFFFFF.toInt(); strokeWidth = density }
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * density }
     private val fill = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val connector = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = density }
+    private val rect = RectF()
     private val hourFormat = DateTimeFormatter.ofPattern("h a", Locale.US).withZone(zone)
     private val minuteFormat = DateTimeFormatter.ofPattern("h:mm", Locale.US).withZone(zone)
     private val readoutTime = DateTimeFormatter.ofPattern("h:mm a", Locale.US).withZone(zone)
@@ -72,7 +105,8 @@ class ChartView(context: Context) : View(context) {
     private val right get() = width - 36 * density
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), (150 * density).toInt())
+        val subtitle = if (title.contains(" · ")) 14 else 0
+        setMeasuredDimension(MeasureSpec.getSize(widthMeasureSpec), ((heightDp + subtitle) * density).toInt())
     }
 
     override fun onTouchEvent(e: MotionEvent): Boolean {
@@ -80,22 +114,100 @@ class ChartView(context: Context) : View(context) {
             MotionEvent.ACTION_DOWN -> {
                 downX = e.x
                 downY = e.y
+                lastRawY = e.rawY
                 scrubbing = false
+                longPressed = false
+                if (onDragStart != null) postDelayed(longPress, ViewConfiguration.getLongPressTimeout().toLong())
                 showCursor(e.x)
             }
             MotionEvent.ACTION_MOVE -> {
+                lastRawY = e.rawY
+                if (longPressed) {
+                    onDragMove?.invoke(e.rawY)
+                    return true
+                }
+                if (abs(e.x - downX) > touchSlop || abs(e.y - downY) > touchSlop) removeCallbacks(longPress)
                 if (!scrubbing && abs(e.x - downX) > touchSlop && abs(e.x - downX) > abs(e.y - downY)) {
                     scrubbing = true
-                    parent.requestDisallowInterceptTouchEvent(true)
+                    parent?.requestDisallowInterceptTouchEvent(true)
                 }
                 if (scrubbing) showCursor(e.x)
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                removeCallbacks(longPress)
+                if (longPressed) {
+                    longPressed = false
+                    parent?.requestDisallowInterceptTouchEvent(false)
+                    onDragEnd?.invoke()
+                    return true
+                }
+                val tapped = e.actionMasked == MotionEvent.ACTION_UP && !scrubbing && !zoomed &&
+                    abs(e.x - downX) < touchSlop && abs(e.y - downY) < touchSlop
                 scrubbing = false
-                parent.requestDisallowInterceptTouchEvent(false)
+                zoomed = false
+                // Before onOpen: it re-renders the page and detaches this view.
+                parent?.requestDisallowInterceptTouchEvent(false)
+                if (tapped) onOpen?.invoke()
             }
         }
         return true
+    }
+
+    /** The span the chart was created with; zooming stays inside it. */
+    private var fullX0 = 0L
+    private var fullX1 = 0L
+    /** Closest zoom: one recording interval, the median gap between this chart's readings. */
+    private var minSpan = 1L
+
+    private fun recordingInterval(): Long {
+        val times = (points.subMap(fullX0, fullX1).keys + extra.flatMap { it.points.subMap(fullX0, fullX1).keys }).sorted()
+        val gaps = times.zipWithNext { a, b -> b - a }.filter { it > 0 }.sorted()
+        return if (gaps.isEmpty()) fullX1 - fullX0 else gaps[gaps.size / 2]
+    }
+    /** True from the second finger until all fingers lift, so the gesture isn't also a tap or scrub. */
+    private var zoomed = false
+    private var lastFocusX = 0f
+
+    private fun fraction(x: Float) = ((x - left) / (right - left)).coerceIn(0f, 1f).toDouble()
+
+    // Pinch zooms the time axis around the fingers; moving both fingers pans.
+    private val scaler = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+        override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+            if (fullX1 <= fullX0) {
+                fullX0 = x0
+                fullX1 = x1
+                minSpan = recordingInterval()
+            }
+            lastFocusX = d.focusX
+            return true
+        }
+
+        override fun onScale(d: ScaleGestureDetector): Boolean {
+            val span = (x1 - x0).toDouble()
+            val full = (fullX1 - fullX0).toDouble()
+            val newSpan = (span / d.scaleFactor).coerceIn(minOf(minSpan.toDouble(), full), full)
+            val focusT = x0 + span * fraction(lastFocusX)
+            val start = (focusT - newSpan * fraction(d.focusX)).coerceIn(fullX0.toDouble(), fullX1 - newSpan)
+            x0 = start.toLong()
+            x1 = (start + newSpan).toLong()
+            lastFocusX = d.focusX
+            invalidate()
+            return true
+        }
+    })
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        scaler.onTouchEvent(e)
+        if (e.actionMasked == MotionEvent.ACTION_POINTER_DOWN) {
+            zoomed = true
+            scrubbing = false
+            cursorTime = null
+            removeCallbacks(longPress)
+            parent?.requestDisallowInterceptTouchEvent(true)
+            invalidate()
+        }
+        if (zoomed && e.actionMasked != MotionEvent.ACTION_UP && e.actionMasked != MotionEvent.ACTION_CANCEL) return true
+        return super.dispatchTouchEvent(e)
     }
 
     private fun showCursor(x: Float) {
@@ -108,15 +220,19 @@ class ChartView(context: Context) : View(context) {
     private fun x(t: Long) = left + (right - left) * (t - x0) / (x1 - x0).coerceAtLeast(1).toFloat()
 
     override fun onDraw(canvas: Canvas) {
-        val top = 22 * density
+        // "Name · numbers": the numbers go on a second, smaller line.
+        val parts = title.split(" · ", limit = 2)
+        val top = (if (parts.size > 1) 36 else 22) * density
         val bottom = height - 18 * density
-        canvas.drawText(title, left, 15 * density, titlePaint)
+        canvas.drawText(parts[0], left, 15 * density, titlePaint)
+        if (parts.size > 1) canvas.drawText(parts[1], left, 30 * density, text)
         canvas.drawLine(left, bottom, right, bottom, grid)
         drawTimeAxis(canvas, top, bottom)
 
         // A bar that starts before x0 (a clock hour already under way) is still shown, clipped.
         val shown = points.subMap(if (kind == Kind.BARS) x0 - barSec + 1 else x0, x1)
-        if (shown.isEmpty()) {
+        val extraShown = if (kind == Kind.LINE) extra.map { it to it.points.subMap(x0, x1) } else emptyList()
+        if (shown.isEmpty() && extraShown.all { it.second.isEmpty() }) {
             canvas.drawText("No data", left, (top + bottom) / 2, text)
             return
         }
@@ -125,8 +241,9 @@ class ChartView(context: Context) : View(context) {
             drawStages(canvas, shown, top, bottom)
         } else {
             val shade = band
-            val lo = yMin ?: minOf(shown.values.min(), shade?.first ?: Float.MAX_VALUE)
-            val hi = (yMax ?: maxOf(shown.values.max(), shade?.second ?: -Float.MAX_VALUE)).let { if (it <= lo) lo + 1 else it }
+            val all = shown.values + extraShown.flatMap { it.second.values }
+            val lo = yMin ?: minOf(all.min(), shade?.first ?: Float.MAX_VALUE)
+            val hi = (yMax ?: maxOf(all.max(), shade?.second ?: -Float.MAX_VALUE)).let { if (it <= lo) lo + 1 else it }
             fun y(v: Float) = bottom - (bottom - top) * ((v - lo) / (hi - lo)).coerceIn(0f, 1f)
             canvas.drawText(format(hi), right + 4 * density, top + 10 * density, text)
             canvas.drawText(format(lo), right + 4 * density, bottom, text)
@@ -135,23 +252,32 @@ class ChartView(context: Context) : View(context) {
                 fill.color = (color and 0x00FFFFFF) or 0x33000000
                 canvas.drawRect(left, y(shade.second), right, y(shade.first), fill)
             }
+            fill.color = 0x33FFFFFF
+            for ((s, e) in spans) {
+                if (e <= x0 || s >= x1) continue
+                canvas.drawRect(maxOf(x(s), left), top, minOf(x(e), right), bottom, fill)
+            }
             line.color = color
             fill.color = color
             if (kind == Kind.BARS) {
                 val w = ((right - left) * barSec / (x1 - x0).toFloat() - density).coerceAtLeast(density)
                 for ((t, v) in shown) canvas.drawRect(maxOf(x(t), left), y(v), x(t) + w, bottom, fill)
             } else {
-                val path = Path()
-                var previous: Long? = null
-                for ((t, v) in shown) {
-                    if (previous == null || t - previous > maxGapSec) path.moveTo(x(t), y(v)) else path.lineTo(x(t), y(v))
-                    previous = t
+                for ((series, c) in listOf(shown to color) + extraShown.map { it.second to it.first.color }) {
+                    line.color = c
+                    fill.color = c
+                    val path = Path()
+                    var previous: Long? = null
+                    for ((t, v) in series) {
+                        if (previous == null || t - previous > maxGapSec) path.moveTo(x(t), y(v)) else path.lineTo(x(t), y(v))
+                        previous = t
+                    }
+                    canvas.drawPath(path, line)
+                    if (series.size < 60) for ((t, v) in series) canvas.drawCircle(x(t), y(v), 2.5f * density, fill)
                 }
-                canvas.drawPath(path, line)
-                if (shown.size < 60) for ((t, v) in shown) canvas.drawCircle(x(t), y(v), 2.5f * density, fill)
             }
         }
-        drawReadout(canvas, shown, top, bottom)
+        drawReadout(canvas, shown, extraShown, top, bottom)
     }
 
     /** Grid lines and labels on whole local hours or minutes, as dense as fits about 8 labels. */
@@ -190,31 +316,49 @@ class ChartView(context: Context) : View(context) {
         }
     }
 
-    /** Rows from top: Awake, REM, Light, Deep (unmeasurable is left blank). */
+    /**
+     * Hypnogram, rows from top: Awake, REM, Light, Deep (unmeasurable is left blank). Each stage is a
+     * rounded bar in its row; thin lines join one stage to the next.
+     */
     private fun drawStages(canvas: Canvas, shown: SortedMap<Long, Float>, top: Float, bottom: Float) {
         val rowH = (bottom - top) / 4
-        STAGE_ROW_NAMES.forEachIndexed { i, name -> canvas.drawText(name, right + 4 * density, top + rowH * i + rowH * 0.7f, text) }
+        val barH = rowH * 0.55f
+        STAGE_ROW_NAMES.forEachIndexed { i, name -> canvas.drawText(name, right + 4 * density, top + rowH * i + rowH * 0.62f, text) }
         val entries = shown.entries.toList()
+        connector.color = 0xFF606060.toInt()
+        var previous: Pair<Float, Int>? = null // x and row where the last stage ended
         for ((i, e) in entries.withIndex()) {
-            val row = STAGE_ROWS[e.value.toInt()] ?: continue
+            val row = STAGE_ROWS[e.value.toInt()]
+            if (row == null) { previous = null; continue }
             val end = entries.getOrNull(i + 1)?.key ?: x1
+            val xs = x(e.key)
+            val mid = { r: Int -> top + rowH * r + rowH / 2 }
+            previous?.let { (px, pr) -> if (pr != row) canvas.drawLine(px, mid(pr), xs, mid(row), connector) }
             fill.color = STAGE_COLORS[e.value.toInt()]
-            canvas.drawRect(x(e.key), top + rowH * row, x(end), top + rowH * (row + 1), fill)
+            rect.set(xs, mid(row) - barH / 2, maxOf(x(end), xs + density), mid(row) + barH / 2)
+            canvas.drawRoundRect(rect, 3 * density, 3 * density, fill)
+            previous = x(end) to row
         }
     }
 
     /** Cursor line plus "time  value" at the top right for the point under the finger. */
-    private fun drawReadout(canvas: Canvas, shown: SortedMap<Long, Float>, top: Float, bottom: Float) {
+    private fun drawReadout(
+        canvas: Canvas, shown: SortedMap<Long, Float>, extraShown: List<Pair<Series, SortedMap<Long, Float>>>, top: Float, bottom: Float,
+    ) {
         val t = cursorTime ?: return
         val label: String
         val at: Long
         when (kind) {
             Kind.LINE -> {
-                val before = shown.headMap(t + 1).let { if (it.isEmpty()) null else it.lastKey() }
-                val after = shown.tailMap(t).let { if (it.isEmpty()) null else it.firstKey() }
-                at = listOfNotNull(before, after).minByOrNull { abs(it - t) } ?: return
+                val all = listOf(name to shown) + extraShown.map { it.first.name to it.second }
+                val nearest = all.flatMap { (_, m) ->
+                    listOfNotNull(m.headMap(t + 1).let { if (it.isEmpty()) null else it.lastKey() },
+                        m.tailMap(t).let { if (it.isEmpty()) null else it.firstKey() })
+                }
+                at = nearest.minByOrNull { abs(it - t) } ?: return
                 val time = (if (multiDay) readoutDate else readoutTime).format(Instant.ofEpochSecond(at))
-                label = "$time   ${format(shown.getValue(at))}$unit"
+                label = if (extraShown.isEmpty()) "$time   ${format(shown.getValue(at))}$unit"
+                else "$time   " + all.mapNotNull { (n, m) -> m[at]?.let { "$n ${format(it)}$unit" } }.joinToString("  ")
             }
             Kind.BARS -> {
                 val head = shown.headMap(t + 1)

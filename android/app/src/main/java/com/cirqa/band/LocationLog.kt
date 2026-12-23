@@ -18,8 +18,8 @@ import java.util.Locale
 import java.util.TreeMap
 
 /**
- * Passive location log: Android hands us every fix it computes for other apps; we never turn on
- * GPS ourselves. Fixes go to `location.csv` (unix seconds, latitude, longitude, accuracy m,
+ * Location log: Android hands us every fix it computes for other apps (passive), and [BandService]
+ * asks for a balanced-power fix every 5 minutes. Fixes go to `location.csv` (unix seconds, latitude, longitude, accuracy m,
  * provider) in the app's files folder and never leave the phone.
  */
 object LocationLog {
@@ -78,7 +78,10 @@ object LocationLog {
 class LocationReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         when (intent.action) {
-            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> LocationLog.start(context)
+            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> {
+                LocationLog.start(context)
+                BandService.startIfAssociated(context)
+            }
             LocationLog.ACTION_FIX -> {
                 val fixes = if (Build.VERSION.SDK_INT >= 33) {
                     intent.getParcelableArrayListExtra(LocationManager.KEY_LOCATIONS, Location::class.java)

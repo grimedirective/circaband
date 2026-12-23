@@ -58,7 +58,7 @@ import java.util.zip.Inflater
  *
  * Everything runs on the main thread; GATT callbacks are posted to [main].
  */
-@SuppressLint("MissingPermission") // MainActivity only starts this once permissions are granted
+@SuppressLint("MissingPermission") // BandService only starts once BLUETOOTH_CONNECT is granted
 class CirqaLink(private val context: Context, private val outDir: File, private val callback: Callback) {
 
     interface Callback {
@@ -66,6 +66,10 @@ class CirqaLink(private val context: Context, private val outDir: File, private 
         fun onLog(line: String)
         fun onFileSaved(file: File)
         fun onSyncDone()
+        /** Handshake finished; the link is ready for [sync], [requestBattery] and [findBand]. */
+        fun onConnected()
+        /** A live heart-rate reading ([liveHeartRate]); [resting] if the band sent one. */
+        fun onHeartRate(bpm: Int, resting: Int?)
         /** Battery [level] in percent, [status] (e.g. "charging"), estimated [hoursLeft] if known. */
         fun onBattery(level: Int, status: String, hoursLeft: Int?)
         /** The band stopped vibrating for find-my-band ([byBand] = dismissed on the band). */
@@ -352,6 +356,13 @@ class CirqaLink(private val context: Context, private val outDir: File, private 
         when {
             service == SVC_GFDI -> gfdiCobs.feed(data, ::onGfdi) { log("Dropped a malformed GFDI frame") }
             service != null && service == transferService -> onTransferData(data)
+            // Realtime HR (layout from Gadgetbridge): type, bpm, resting bpm, then ff ff.
+            service == SVC_REALTIME_HR -> if (data.size >= 3) {
+                val bpm = data[1].toInt() and 0xFF
+                if (bpm > 0) callback.onHeartRate(bpm, (data[2].toInt() and 0xFF).takeIf { it > 0 })
+            } else {
+                log("Short live heart rate frame: ${brief(v)}")
+            }
             else -> log("Data on unknown handle $handle: ${brief(v)}")
         }
     }
@@ -372,6 +383,7 @@ class CirqaLink(private val context: Context, private val outDir: File, private 
                 if (result != 0) {
                     log("Band refused service ${serviceName(service)} (status $result)")
                     if (service == transferService) transferFailed("the band refused the transfer service")
+                    if (service == SVC_REALTIME_HR) status("Live heart rate: the band refused (status $result)")
                     return
                 }
                 val handle = bb.get().toInt() and 0xFF
@@ -417,8 +429,17 @@ class CirqaLink(private val context: Context, private val outDir: File, private 
             .put(0).put(type.toByte()).putLong(CLIENT_ID).putShort(service.toShort()).put(extra.toByte())
             .array()
 
+    /** Starts or stops the band streaming heart rate; readings arrive in [Callback.onHeartRate]. */
+    fun liveHeartRate(enable: Boolean) {
+        if (!ready) return
+        val handle = handleByService[SVC_REALTIME_HR]
+        if (enable && handle == null) writeRaw(management(REGISTER_ML_REQ, SVC_REALTIME_HR, 0))
+        if (!enable && handle != null) writeRaw(management(CLOSE_HANDLE_REQ, SVC_REALTIME_HR, handle))
+    }
+
     private fun serviceName(code: Int) = when (code) {
         SVC_GFDI -> "GFDI"
+        SVC_REALTIME_HR -> "live heart rate"
         in FILE_TRANSFER_SERVICES -> "file transfer 0x${code.toString(16)}"
         else -> "service $code"
     }
@@ -512,7 +533,7 @@ class CirqaLink(private val context: Context, private val outDir: File, private 
         ready = true
         status("Connected")
         requestBattery()
-        sync()
+        callback.onConnected()
     }
 
     private fun systemEvent(event: Int) = send(Gfdi.Out(Gfdi.SYSTEM_EVENT).u8(event).u8(0).build(), "system event $event")
@@ -1016,10 +1037,13 @@ class CirqaLink(private val context: Context, private val outDir: File, private 
         private const val REGISTER_ML_REQ = 0
         private const val REGISTER_ML_RESP = 1
         private const val CLOSE_HANDLE_RESP = 3
+        private const val CLOSE_HANDLE_REQ = 2
         private const val CLOSE_ALL_REQ = 5
         private const val CLOSE_ALL_RESP = 6
 
         private const val SVC_GFDI = 1
+        /** Multi-link service code for realtime heart rate (Gadgetbridge CommunicatorV2). */
+        private const val SVC_REALTIME_HR = 6
         private val FILE_TRANSFER_SERVICES = listOf(0x2018, 0x4018, 0x6018, 0xA018, 0xC018, 0xE018)
 
         private const val CHUNK_KEPT = 0

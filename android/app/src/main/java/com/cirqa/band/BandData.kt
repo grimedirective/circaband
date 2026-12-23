@@ -15,6 +15,10 @@ import com.garmin.fit.RecordMesg
 import com.garmin.fit.RespirationRateMesg
 import com.garmin.fit.SessionMesg
 import com.garmin.fit.SkinTempOvernightMesg
+import com.garmin.fit.SleepDisruptionOvernightSeverityMesg
+import com.garmin.fit.SleepDisruptionSeverity
+import com.garmin.fit.SleepDisruptionSeverityPeriodMesg
+import com.garmin.fit.Spo2MeasurementType
 import com.garmin.fit.SleepAssessmentMesg
 import com.garmin.fit.SleepLevelMesg
 import com.garmin.fit.Spo2DataMesg
@@ -33,6 +37,18 @@ class Night(val wakeDate: LocalDate) {
     /** Each stage starts at its key and lasts until the next key (or [end]). See [SLEEP_STAGES]. */
     val stages = TreeMap<Long, Int>()
     var score: Int? = null
+    /** Garmin's 0-100 sleep subscores (higher is better) and awakenings count, from sleep_assessment. */
+    var qualityScore: Int? = null
+    var recoveryScore: Int? = null
+    var durationScore: Int? = null
+    var deepScore: Int? = null
+    var lightScore: Int? = null
+    var remScore: Int? = null
+    var awakeTimeScore: Int? = null
+    var awakeningsScore: Int? = null
+    var interruptionsScore: Int? = null
+    var restlessnessScore: Int? = null
+    var awakenings: Int? = null
     var avgStress: Float? = null
     val hrv = TreeMap<Long, Float>()
     var hrvLastNight: Float? = null
@@ -43,7 +59,21 @@ class Night(val wakeDate: LocalDate) {
     var hrvBaselineHigh: Float? = null
     /** Change from your usual overnight skin temperature, °C. */
     var skinTempDeviation: Float? = null
+    /** 7-day average of [skinTempDeviation], °C. */
+    var skinTemp7DayDeviation: Float? = null
+    /** Overnight skin temperature, °C. */
+    var skinTempNightly: Float? = null
+    /** Garmin's overnight sleep disruption rating: none, low, medium or high. */
+    var disruption: String? = null
+    /** Sleep disruption periods: each rating is keyed by the time its period ends. */
+    val disruptionPeriods = TreeMap<Long, String>()
+    /** Your usual overnight skin temperature (nightly value minus deviation), °C. */
+    val skinTempBaseline: Float?
+        get() = skinTempNightly?.let { n -> skinTempDeviation?.let { n - it } }
 }
+
+/** A nap the band detected or you logged. Times are Unix seconds; [feedback] is Garmin's verdict. */
+class Nap(val start: Long, val end: Long, val feedback: String?)
 
 class Activity(val start: Long) {
     var name = ""
@@ -73,8 +103,11 @@ class BandData {
     val bodyBattery = TreeMap<Long, Float>()
     val respiration = TreeMap<Long, Float>()
     val spo2 = TreeMap<Long, Float>()
+    /** Per-minute skin temperature change, °C (message 397; reference point not known). */
+    val skinTemp = TreeMap<Long, Float>()
     val restingHr = TreeMap<LocalDate, Int>()
     val nights = TreeMap<LocalDate, Night>()
+    val naps = TreeMap<Long, Nap>()
     val activities = TreeMap<Long, Activity>()
 
     private val loaded = HashSet<String>()
@@ -140,6 +173,8 @@ class BandData {
             49 -> parseSleep(mesgs)
             68 -> parseHrv(mesgs)
             73 -> parseSkinTemp(mesgs)
+            79 -> parseDisruption(mesgs)
+            72 -> parseNaps(mesgs)
             4 -> parseActivity(mesgs)
         }
     }
@@ -186,6 +221,7 @@ class BandData {
                 }
                 MesgNum.SPO2_DATA -> {
                     val s = Spo2DataMesg(m)
+                    if (s.mode == Spo2MeasurementType.OFF_WRIST) continue
                     val unix = (s.timestamp?.timestamp ?: continue) + Gfdi.GARMIN_EPOCH
                     s.readingSpo2?.toInt()?.takeIf { it in 1..100 }?.let { spo2[unix] = it.toFloat() }
                 }
@@ -216,6 +252,17 @@ class BandData {
         mesgs.firstOrNull { it.num == MesgNum.SLEEP_ASSESSMENT }?.let {
             val a = SleepAssessmentMesg(it)
             night.score = a.overallSleepScore?.toInt()
+            night.qualityScore = a.sleepQualityScore?.toInt()
+            night.recoveryScore = a.sleepRecoveryScore?.toInt()
+            night.durationScore = a.sleepDurationScore?.toInt()
+            night.deepScore = a.deepSleepScore?.toInt()
+            night.lightScore = a.lightSleepScore?.toInt()
+            night.remScore = a.remSleepScore?.toInt()
+            night.awakeTimeScore = a.awakeTimeScore?.toInt()
+            night.awakeningsScore = a.awakeningsCountScore?.toInt()
+            night.interruptionsScore = a.interruptionsScore?.toInt()
+            night.restlessnessScore = a.sleepRestlessnessScore?.toInt()
+            night.awakenings = a.awakeningsCount?.toInt()
             night.avgStress = a.averageStressDuringSleep
         }
     }
@@ -237,9 +284,42 @@ class BandData {
     }
 
     private fun parseSkinTemp(mesgs: List<Mesg>) {
+        for (m in mesgs) {
+            if (m.num != SKIN_TEMP_SAMPLE) continue
+            val t = (m.getFieldLongValue(253) ?: continue) + Gfdi.GARMIN_EPOCH
+            skinTemp[t] = m.getFieldFloatValue(1) ?: continue // consecutive files overlap; same key dedupes
+        }
         val s = mesgs.firstOrNull { it.num == MesgNum.SKIN_TEMP_OVERNIGHT }?.let { SkinTempOvernightMesg(it) } ?: return
         val t = (s.timestamp?.timestamp ?: return) + Gfdi.GARMIN_EPOCH
-        night(localDate(t)).skinTempDeviation = s.averageDeviation
+        val night = night(localDate(t))
+        night.skinTempDeviation = s.averageDeviation
+        night.skinTemp7DayDeviation = s.average7DayDeviation
+        night.skinTempNightly = s.nightlyValue
+    }
+
+    private fun parseDisruption(mesgs: List<Mesg>) {
+        val o = mesgs.firstOrNull { it.num == MesgNum.SLEEP_DISRUPTION_OVERNIGHT_SEVERITY }?.let { SleepDisruptionOvernightSeverityMesg(it) } ?: return
+        val night = night(localDate((o.timestamp?.timestamp ?: return) + Gfdi.GARMIN_EPOCH))
+        night.disruption = o.severity?.takeIf { it != SleepDisruptionSeverity.INVALID }?.name?.lowercase()
+        for (m in mesgs) {
+            if (m.num != MesgNum.SLEEP_DISRUPTION_SEVERITY_PERIOD) continue
+            val p = SleepDisruptionSeverityPeriodMesg(m)
+            val t = (p.timestamp?.timestamp ?: continue) + Gfdi.GARMIN_EPOCH
+            // The first period message has no rating; it appears to mark when sleep began.
+            night.disruptionPeriods[t] = p.severity?.takeIf { it != SleepDisruptionSeverity.INVALID }?.name?.lowercase() ?: continue
+        }
+    }
+
+    /** nap_event (message 412) isn't in this Java SDK version, so its fields are read by number. */
+    private fun parseNaps(mesgs: List<Mesg>) {
+        for (m in mesgs) {
+            if (m.num != NAP_EVENT) continue
+            if ((m.getFieldShortValue(5) ?: 0).toInt() != 0) continue // is_deleted
+            val start = (m.getFieldLongValue(0) ?: continue) + Gfdi.GARMIN_EPOCH
+            val end = (m.getFieldLongValue(2) ?: continue) + Gfdi.GARMIN_EPOCH
+            val feedback = m.getFieldShortValue(4)?.toInt()?.let { NAP_FEEDBACK.getOrNull(it) }
+            naps[start] = Nap(start, end, feedback)
+        }
     }
 
     private fun parseActivity(mesgs: List<Mesg>) {
@@ -271,6 +351,19 @@ class BandData {
     companion object {
         private const val RUNNING = 1
         private const val WALKING = 6
+        /** Unnamed message in skin temperature files: field 253 timestamp, field 1 change in °C. */
+        private const val SKIN_TEMP_SAMPLE = 397
+        private const val NAP_EVENT = 412
+        /** nap_period_feedback values 0-17 (FIT profile 21.221). */
+        private val NAP_FEEDBACK = listOf(
+            null, "multiple naps during the day",
+            "jet lag: ideal timing, ideal length", "jet lag: ideal timing, long", "jet lag: late, ideal length", "jet lag: late, long",
+            "ideal timing and length, low need", "ideal timing and length, high need",
+            "ideal timing, long, low need", "ideal timing, long, high need",
+            "late, ideal length, low need", "late, ideal length, high need",
+            "late, long, low need", "late, long, high need",
+            "ideal length, low need", "ideal length, high need", "long, low need", "long, high need",
+        )
         /** sleep_level values: 0 unmeasurable, 1 awake, 2 light, 3 deep, 4 REM. */
         val SLEEP_STAGES = listOf("Unmeasurable", "Awake", "Light", "Deep", "REM")
     }
